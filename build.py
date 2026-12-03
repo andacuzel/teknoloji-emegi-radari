@@ -16,6 +16,7 @@ import sys
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -24,8 +25,10 @@ from email.utils import format_datetime
 from pathlib import Path
 
 import feedparser
+import numpy as np
 import yaml
 from jinja2 import Environment, FileSystemLoader, select_autoescape
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 
 ROOT = Path(__file__).resolve().parent
 FEEDS_FILE = ROOT / "feeds.yaml"
@@ -289,9 +292,12 @@ def parse_entries(feed: dict, entries) -> list[dict]:
             summary = re.sub(r"\s+", " ", BSKY_NOISE.sub(" ", summary)).strip()
             title = re.sub(r"\s+", " ", BSKY_NOISE.sub(" ", title)).strip()
             source = re.sub(r"\s*\(Bluesky\)\s*$", "", source, flags=re.I)
+        # Gruplama ve etiketler için özetin tam (temizlenmiş) metni
+        body = summary
 
         # Başlıksız öğeler (ör. Bluesky gönderileri): metnin ilk 120 karakteri başlık olur.
-        if not title or normalize_title(title) == normalize_title(summary):
+        # (Google Haberler hariç: orada açıklama "Başlık Yayıncı" olduğundan başlıkla eş görünür.)
+        if not title or (not gn and normalize_title(title) == normalize_title(summary)):
             if not summary:
                 continue
             title = shorten(summary, TITLE_FALLBACK_CHARS)
@@ -310,6 +316,7 @@ def parse_entries(feed: dict, entries) -> list[dict]:
             source = publisher or "Google Haberler"
             # Google Haberler özetleri yalnızca başlık + yayıncı tekrarıdır.
             summary = ""
+            body = ""
 
         items.append({
             "title": title,
@@ -325,26 +332,322 @@ def parse_entries(feed: dict, entries) -> list[dict]:
             "badge": "Bluesky" if bsky else ("HN" if hn else ""),
             "comments": comments,
             "match_text": match_text,
-            "in_all": True,  # "Tümü" görünümünde gösterilsin mi
+            "body": body,
         })
     return items
 
 
-def dedupe(items: list[dict]) -> list[dict]:
-    # Google Haberler olmayan kopyalar önce gelsin ki tercih edilsinler.
-    ordered = sorted(items, key=lambda i: (i["is_gn"], -i["dt"].timestamp()))
-    seen_links: set[str] = set()
-    seen_titles: set[str] = set()
-    out = []
-    for it in ordered:
-        key_t = normalize_title(it["title"])
-        if it["link"] in seen_links or (key_t and key_t in seen_titles):
+
+
+# --------------------------------------------------------------------------- #
+# Aynı hikâyeyi gruplama (kurala dayalı; yapay zekâ / API kullanılmaz)
+# --------------------------------------------------------------------------- #
+
+SIMILARITY_THRESHOLD = 0.45   # TF-IDF kosinüs benzerliği alt sınırı
+MERGE_WINDOW_HOURS = 72       # iki öğe en fazla bu kadar saat arayla birleşir
+GROUP_MAX_SPAN_DAYS = 7       # bir grup en eskiden en yeniye bu kadar günü aşamaz
+COMPARE_SUMMARY_CHARS = 200
+TAG_SUMMARY_CHARS = 600       # etiketler başlık + özetin girişine bakar (filtreyle aynı neden)
+
+TRACKING_PARAM_RE = re.compile(r"^(utm_|fbclid|gclid|ref)", re.I)
+URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
+GENERIC_TERMS = {"the", "a", "an", "this", "how", "why", "what", "new", "ai", "us", "uk", "ceo"}
+# Başlık Biçiminde Yazılan Manşetlerde "Of", "And", "To" gibi bağlaçlar da büyük harflidir;
+# bunlar ortak "anahtar terim" sayılmasın diye İngilizce durak kelimeleri de yok sayılır.
+IGNORED_TERMS = GENERIC_TERMS | set(ENGLISH_STOP_WORDS)
+
+
+def canonical_url(url: str) -> str:
+    """Bağlantıyı karşılaştırma için sadeleştirir: küçük harfli şema/host, www./amp. yok,
+    /amp yok, izleme parametreleri yok, sondaki / ve #parça yok.
+    (http ve https aynı sayılır, şema anahtara katılmaz.)"""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return url.strip().lower()
+    host = (parts.hostname or "").lower()
+    for prefix in ("www.", "amp."):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+    segments = [seg for seg in parts.path.split("/") if seg and seg.lower() != "amp"]
+    path = "/" + "/".join(segments) if segments else ""
+    query = urllib.parse.urlencode([
+        (k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        if not TRACKING_PARAM_RE.match(k)
+    ])
+    return host + path + (f"?{query}" if query else "")
+
+
+def first_url_in(text: str) -> str | None:
+    for m in URL_RE.finditer(text or ""):
+        url = m.group(0).rstrip(".,;:!?…")
+        if url.endswith("...") or "…" in m.group(0):
+            continue  # kısaltılmış (kesik) bağlantı
+        return url
+    return None
+
+
+def compare_text(it: dict) -> str:
+    return f"{it['title']}. {it['body'][:COMPARE_SUMMARY_CHARS]}".strip()
+
+
+def key_terms(text: str) -> set[str]:
+    """Cümle başında olmayan büyük harfli kelimeler + sayılar (küçük harfe çevrilmiş)."""
+    terms: set[str] = set()
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+|\s+[–—|]\s+|:\s+", text):
+        words = re.findall(r"[^\W\d_][\w'’&-]*", sentence)
+        for w in words[1:]:
+            w = re.sub(r"['’]s$", "", w)
+            if w[:1].isupper() and w.lower() not in IGNORED_TERMS:
+                terms.add(w.lower())
+    for num in re.findall(r"\d+(?:[.,]\d+)*", text):
+        terms.add(num)
+    return terms
+
+
+class UnionFind:
+    def __init__(self, n: int):
+        self.parent = list(range(n))
+
+    def find(self, x: int) -> int:
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+
+
+def drop_exact_duplicates(items: list[dict]) -> list[dict]:
+    """Aynı kaynağın aynı haberi iki kez gelmesini (ör. iki Google Haberler araması) eler.
+    Google Haberler dışındaki kopya tercih edilir."""
+    out, seen = [], set()
+    for it in sorted(items, key=lambda i: (i["is_gn"], i["dt"])):
+        src = it["source"].lower()
+        keys = {(src, "l", canonical_url(it["link"])), (src, "t", normalize_title(it["title"]))}
+        if keys & seen:
             continue
-        seen_links.add(it["link"])
-        if key_t:
-            seen_titles.add(key_t)
+        seen |= keys
         out.append(it)
     return out
+
+
+def lead_rank(it: dict) -> tuple:
+    """Grubun başında gösterilecek öğe: resmî sendika > analiz > haber sitesi >
+    Google Haberler > sosyal medya; eşitlikte haberi ilk veren."""
+    if it["category"] == "Sendikalar":
+        rank = 0
+    elif it["category"] == "Analiz":
+        rank = 1
+    elif it["category"] == "Sosyal medya" or it["is_social"]:
+        rank = 4
+    elif it["is_gn"]:
+        rank = 3
+    else:
+        rank = 2
+    return (rank, it["dt"])
+
+
+def group_items(items: list[dict], threshold: float = SIMILARITY_THRESHOLD) -> list[list[dict]]:
+    n = len(items)
+    uf = UnionFind(n)
+
+    # Adım A: aynı (sadeleştirilmiş) bağlantı. HN öğelerinin bağlantısı zaten asıl makale;
+    # Bluesky gönderisindeki ilk bağlantı da ek anahtar olarak kullanılır.
+    # Ayrıca birebir aynı başlık (en az 4 kelime) de aynı hikâye sayılır.
+    owner: dict[str, int] = {}
+    for idx, it in enumerate(items):
+        keys = {"l:" + canonical_url(it["link"])}
+        if it["is_bsky"]:
+            url = first_url_in(it["body"])
+            if url:
+                keys.add("l:" + canonical_url(url))
+        nt = normalize_title(it["title"])
+        if len(nt.split()) >= 4:
+            keys.add("t:" + nt)
+        for k in keys:
+            if k in owner:
+                uf.union(owner[k], idx)
+            else:
+                owner[k] = idx
+
+    # Adım B: başlık (+ özet girişi) benzerliği
+    texts = [compare_text(it) for it in items]
+    terms = [key_terms(t) for t in texts]
+    try:
+        matrix = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), sublinear_tf=True).fit_transform(texts)
+        sim = (matrix @ matrix.T).toarray()  # TF-IDF satırları L2-normlu: çarpım = kosinüs
+    except ValueError:  # hiç kelime kalmadıysa
+        sim = np.zeros((n, n))
+    window = MERGE_WINDOW_HOURS * 3600
+    for a, b in np.argwhere(np.triu(sim, k=1) >= threshold):
+        a, b = int(a), int(b)
+        if abs((items[a]["dt"] - items[b]["dt"]).total_seconds()) > window:
+            continue
+        if not (terms[a] & terms[b]):
+            continue
+        uf.union(a, b)
+
+    clusters: dict[int, list[dict]] = {}
+    for idx, it in enumerate(items):
+        clusters.setdefault(uf.find(idx), []).append(it)
+
+    # Bir grup 7 günden uzun bir aralığa yayılamaz: gerekirse zamana göre böl.
+    max_span = timedelta(days=GROUP_MAX_SPAN_DAYS)
+    groups: list[list[dict]] = []
+    for members in clusters.values():
+        members.sort(key=lambda i: i["dt"])
+        chunk = [members[0]]
+        for it in members[1:]:
+            if it["dt"] - chunk[0]["dt"] > max_span:
+                groups.append(chunk)
+                chunk = [it]
+            else:
+                chunk.append(it)
+        groups.append(chunk)
+    return groups
+
+
+# --------------------------------------------------------------------------- #
+# Kazanım / Alarm etiketleri (anahtar kelimeyle)
+# --------------------------------------------------------------------------- #
+
+# Not: Bu listeler, gerçek verideki örneklere bakılarak özgün listeden sıkılaştırıldı:
+# "union recognition", "protections", "first contract", "union contract" ve tek başına "raises"
+# çok fazla yanlış eşleşme veriyordu (oylama öncesi haberler, talepler, "fight for a first
+# contract", "raises concerns"); bunlar çıkarıldı. Tek başına "win"/"victory"/"victoire" de
+# çoğu zaman hedef bildiriyordu ("Build to Win", "la victoire est au bout du chemin"); yerine
+# sonuç bildiren kalıplar kondu.
+KAZANIM_KEYWORDS = [
+    "ratif*", "tentative agreement",
+    "finalize union contract", "finalizes union contract", "finalized union contract",
+    "finalise union contract", "finalises union contract", "finalised union contract",
+    "reached an agreement", "reach agreement", "collective agreement",
+    "voluntary recognition", "recognize the union", "recognise the union",
+    "recognized the union", "recognised the union",
+    "voted to unionize", "voted to unionise", "vote to unionize", "vote to unionise",
+    "voted to join", "reinstat*", "back pay", "neutrality agreement",
+    "pay rise", "pay raises", "wage raises", "ruled in favor", "ruled in favour",
+    "NLRB found", "NLRB ruled",
+    # Fransızca
+    "réintégr*", "reconnaissance syndicale",
+]
+# Çok anlamlı kelimeler: yalnızca aynı metinde emek/sendika bağlamı da varsa sayılır
+# (seçim zaferleri, şirket anlaşmaları, yatırım haberleri elensin diye).
+KAZANIM_WIN_KEYWORDS = [
+    "won", "wins", "declares victory", "declared victory", "claims victory", "claimed victory",
+    "a victory for", "victory for workers", "historic victory", "major victory", "big victory",
+    "big win", "major win", "huge win", "historic win",
+    "victoire syndicale", "une victoire pour", "victoire pour les",
+]
+KAZANIM_CONTEXT_KEYWORDS = KAZANIM_WIN_KEYWORDS + ["secured", "secures", "settlement", "accord"]
+KAZANIM_WIN_EXCLUDE = ["game of the year", "award", "awards", "GOTY", "esports", "tournament", "box office"]
+# Bunlar geçiyorsa kazanım değil, yenilgi haberidir (ör. "staff vote against union recognition").
+KAZANIM_NEGATORS = ["voted against", "vote against", "voted down", "vote down", "reject*", "voted no"]
+LABOR_CONTEXT_FR = ["syndicat*", "syndical*", "grève*", "salarié*", "travailleu*"]
+CONTRACTIONS_RE = re.compile(r"\bwon['’]t\b", re.I)
+HASHTAG_RE = re.compile(r"#\w+")  # kampanya etiketleri (#RatifyILO190) sonuç değildir
+
+ALARM_KEYWORDS = [
+    "layoff*", "laid off", "lay off", "lays off", "job cuts", "cuts jobs", "cutting jobs",
+    "cut jobs", "redundanc*", "fired", "firing", "fires", "union-bust*", "union bust*",
+    "retaliat*", "unfair dismissal", "dismiss*", "closure", "closes studio", "shut down",
+    "shuts down", "shutter*", "refuses to bargain", "refused to bargain",
+    "refusing to bargain", "anti-union", "replaced by AI", "replace workers with AI",
+    "replacing workers with AI",
+    # Fransızca
+    "licenci*", "suppression de postes", "suppressions de postes", "fermeture", "plan social",
+]
+
+KAZANIM_RE = _keyword_regex(KAZANIM_KEYWORDS)
+KAZANIM_CONTEXT_RE = _keyword_regex(KAZANIM_CONTEXT_KEYWORDS)
+KAZANIM_WIN_RE = _keyword_regex(KAZANIM_WIN_KEYWORDS)
+KAZANIM_WIN_EXCLUDE_RE = _keyword_regex(KAZANIM_WIN_EXCLUDE)
+KAZANIM_NEGATOR_RE = _keyword_regex(KAZANIM_NEGATORS)
+LABOR_CONTEXT_FR_RE = _keyword_regex(LABOR_CONTEXT_FR)
+ALARM_RE = _keyword_regex(ALARM_KEYWORDS)
+
+
+def tag_text(it: dict) -> str:
+    return f"{it['title']} {it['body'][:TAG_SUMMARY_CHARS]}"
+
+
+def is_kazanim(text: str) -> bool:
+    text = HASHTAG_RE.sub(" ", CONTRACTIONS_RE.sub(" ", text))  # "won't" bir "won" değildir
+    if KAZANIM_NEGATOR_RE.search(text):
+        return False
+    if KAZANIM_RE.search(text):
+        return True
+    m = KAZANIM_CONTEXT_RE.search(text)
+    if not m:
+        return False
+    if KAZANIM_WIN_RE.search(text) and KAZANIM_WIN_EXCLUDE_RE.search(text):
+        # ödül/turnuva haberi: yalnızca win/won/victory dışı bir bağlam kelimesi varsa say
+        rest = KAZANIM_WIN_RE.sub(" ", text)
+        if not KAZANIM_CONTEXT_RE.search(rest):
+            return False
+        text = rest
+    has_context = bool(matches_labor(KAZANIM_CONTEXT_RE.sub(" ", text)) or LABOR_CONTEXT_FR_RE.search(text))
+    return has_context
+
+
+def is_alarm(text: str) -> bool:
+    return bool(ALARM_RE.search(text))
+
+
+def make_group(members: list[dict]) -> dict:
+    lead = min(members, key=lead_rank)
+    others = sorted((m for m in members if m is not lead), key=lambda m: m["dt"], reverse=True)
+    texts = [tag_text(m) for m in members]
+    return {
+        "lead": lead,
+        "others": others,
+        "size": len(members),
+        "dt": max(m["dt"] for m in members),  # hikâye yeni haber aldıkça üstte kalır
+        "category": lead["category"],
+        "is_social": lead["is_social"],
+        "feed_url": lead["feed_url"],
+        "kazanim": any(is_kazanim(t) for t in texts),
+        "alarm": any(is_alarm(t) for t in texts),
+        "in_all": True,  # "Tümü" görünümünde gösterilsin mi
+    }
+
+
+# "Bugün tarihte" paylaşımları haber değildir; sosyal medyadan çıkarılır.
+OTD_RE = re.compile(r"(?<![\w#])#(?:otd|onthisday)\b", re.IGNORECASE)
+
+
+def drop_on_this_day(items: list[dict]) -> tuple[list[dict], dict[str, int]]:
+    kept, dropped = [], {}
+    for it in items:
+        text = f"{it['title']} {it['summary']} {it['body']}"
+        if it["category"] == "Sosyal medya" and OTD_RE.search(text):
+            dropped[it["source"]] = dropped.get(it["source"], 0) + 1
+        else:
+            kept.append(it)
+    return kept, dropped
+
+
+def build_groups(items: list[dict], now: datetime, threshold: float = SIMILARITY_THRESHOLD) -> list[dict]:
+    groups = [make_group(m) for m in group_items(drop_exact_duplicates(items), threshold)]
+    groups.sort(key=lambda g: g["dt"], reverse=True)
+
+    # Sosyal medya (Bluesky, Hacker News) gürültülü: başında sosyal medya öğesi olan
+    # gruplardan "Tümü"de kaynak başına son 7 günün en fazla 3'ü. "Sosyal medya"
+    # filtresi 45 gün içindeki hepsini gösterir.
+    news = [g for g in groups if not g["is_social"]][:PAGE_LIMIT]
+    social = [g for g in groups if g["is_social"]][:SOCIAL_PAGE_LIMIT]
+    social_cutoff = now - timedelta(days=SOCIAL_ALL_DAYS)
+    per_source: dict[str, int] = {}
+    for g in social:  # en yeniden eskiye
+        n = per_source.get(g["feed_url"], 0)
+        g["in_all"] = g["dt"] >= social_cutoff and n < SOCIAL_ALL_PER_ACCOUNT
+        if g["in_all"]:
+            per_source[g["feed_url"]] = n + 1
+    return sorted(news + social, key=lambda g: g["dt"], reverse=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -354,7 +657,12 @@ def dedupe(items: list[dict]) -> list[dict]:
 ATOM_NS = "http://www.w3.org/2005/Atom"
 
 
-def write_rss(path: Path, items: list[dict], base: str, now: datetime) -> None:
+def other_sources(group: dict) -> list[str]:
+    lead_src = group["lead"]["source"]
+    return [s for s in dict.fromkeys(m["source"] for m in group["others"]) if s != lead_src]
+
+
+def write_rss(path: Path, groups: list[dict], base: str, now: datetime) -> None:
     ET.register_namespace("atom", ATOM_NS)
     rss = ET.Element("rss", {"version": "2.0"})
     ch = ET.SubElement(rss, "channel")
@@ -367,16 +675,22 @@ def write_rss(path: Path, items: list[dict], base: str, now: datetime) -> None:
     ET.SubElement(ch, f"{{{ATOM_NS}}}link", {
         "href": base + "feed.xml", "rel": "self", "type": "application/rss+xml",
     })
-    for it in items:
+    for g in groups:
+        it = g["lead"]
+        prefix = ("[Kazanım] " if g["kazanim"] else "") + ("[Alarm] " if g["alarm"] else "")
         el = ET.SubElement(ch, "item")
-        ET.SubElement(el, "title").text = it["title"]
+        ET.SubElement(el, "title").text = prefix + it["title"]
         ET.SubElement(el, "link").text = it["link"]
         ET.SubElement(el, "guid", {"isPermaLink": "true"}).text = it["link"]
-        ET.SubElement(el, "pubDate").text = format_datetime(it["dt"])
+        ET.SubElement(el, "pubDate").text = format_datetime(g["dt"])
         ET.SubElement(el, "category").text = it["category"]
         ET.SubElement(el, "source", {"url": it["feed_url"]}).text = it["source"]
-        if it["summary"]:
-            ET.SubElement(el, "description").text = it["summary"]
+        parts = [it["summary"]] if it["summary"] else []
+        also = other_sources(g)
+        if also:
+            parts.append("Ayrıca: " + ", ".join(also))
+        if parts:
+            ET.SubElement(el, "description").text = "\n\n".join(parts)
     tree = ET.ElementTree(rss)
     ET.indent(tree, space="  ")
     tree.write(path, encoding="utf-8", xml_declaration=True)
@@ -401,7 +715,20 @@ def write_opml(path: Path, feeds: list[dict], now: datetime) -> None:
     tree.write(path, encoding="utf-8", xml_declaration=True)
 
 
-def write_html(path: Path, items, feeds, failed, base, now) -> None:
+def with_dates(it: dict) -> dict:
+    return {**it, "date_tr": tr_date(it["dt"]), "date_iso": it["dt"].isoformat()}
+
+
+def week_stats(groups: list[dict], now: datetime) -> dict:
+    week = [g for g in groups if g["in_all"] and g["dt"] >= now - timedelta(days=7)]
+    return {
+        "stories": len(week),
+        "kazanim": sum(g["kazanim"] for g in week),
+        "alarm": sum(g["alarm"] for g in week),
+    }
+
+
+def write_html(path: Path, groups, feeds, failed, base, now) -> None:
     env = Environment(
         loader=FileSystemLoader(TEMPLATES_DIR),
         autoescape=select_autoescape(["html", "j2"]),
@@ -413,7 +740,13 @@ def write_html(path: Path, items, feeds, failed, base, now) -> None:
     page = env.get_template("index.html.j2").render(
         title=SITE_TITLE,
         description=SITE_DESCRIPTION,
-        items=[{**it, "date_tr": tr_date(it["dt"]), "date_iso": it["dt"].isoformat()} for it in items],
+        groups=[{
+            **g,
+            "lead": with_dates(g["lead"]),
+            "others": [with_dates(m) for m in g["others"]],
+            "date_iso": g["dt"].isoformat(),
+        } for g in groups],
+        week=week_stats(groups, now),
         categories=categories,
         failed=failed,
         feed_count=len(feeds),
@@ -427,15 +760,9 @@ def write_html(path: Path, items, feeds, failed, base, now) -> None:
 
 # --------------------------------------------------------------------------- #
 
-def main(argv: list[str]) -> int:
-    out_dir = Path(argv[1]).resolve() if len(argv) > 1 else ROOT / "site"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    feeds = yaml.safe_load(FEEDS_FILE.read_text(encoding="utf-8"))["feeds"]
-    base = base_url()
-    now = datetime.now(timezone.utc).replace(microsecond=0)
+def collect(feeds: list[dict], now: datetime) -> tuple[list[dict], list[dict], list[tuple]]:
+    """Tüm kaynakları çeker, filtreler; (son 45 günün öğeleri, hatalı kaynaklar, filtre özeti)."""
     cutoff = now - timedelta(days=MAX_AGE_DAYS)
-
     all_items: list[dict] = []
     failed: list[dict] = []
     filter_stats: list[tuple] = []
@@ -457,8 +784,8 @@ def main(argv: list[str]) -> int:
         other_results = list(pool.map(fetch, other_feeds))
         gn_results = gn_future.result()
     by_url = {r[0]["url"]: r for r in gn_results + other_results}
-    results = [by_url[f["url"]] for f in feeds]
-    for feed, items, err in results:
+    for feed in feeds:
+        _, items, err = by_url[feed["url"]]
         if err:
             failed.append({"name": feed["name"], "url": feed["url"], "reason": err})
             print(f"  ✗ {feed['name']}: {err}")
@@ -478,36 +805,46 @@ def main(argv: list[str]) -> int:
         else:
             print(f"  ✓ {feed['name']}: {fetched} öğe, {len(recent)} son {MAX_AGE_DAYS} gün")
         all_items.extend(recent)
+    return all_items, failed, filter_stats
 
-    items = sorted(dedupe(all_items), key=lambda i: i["dt"], reverse=True)
 
-    # Sosyal medya (Bluesky, Hacker News) gürültülü: "Tümü"de her kaynaktan son 7 günün
-    # en fazla 3 öğesi.
-    # "Sosyal medya" filtresi 45 gün içindeki tüm gönderileri gösterir.
-    news = [i for i in items if not i["is_social"]][:PAGE_LIMIT]
-    social = [i for i in items if i["is_social"]][:SOCIAL_PAGE_LIMIT]
-    social_cutoff = now - timedelta(days=SOCIAL_ALL_DAYS)
-    per_account: dict[str, int] = {}
-    for it in social:  # en yeniden eskiye
-        n = per_account.get(it["feed_url"], 0)
-        it["in_all"] = it["dt"] >= social_cutoff and n < SOCIAL_ALL_PER_ACCOUNT
-        if it["in_all"]:
-            per_account[it["feed_url"]] = n + 1
-    page_items = sorted(news + social, key=lambda i: i["dt"], reverse=True)
-    rss_items = [i for i in page_items if i["in_all"]][:FEED_LIMIT]
+def main(argv: list[str]) -> int:
+    out_dir = Path(argv[1]).resolve() if len(argv) > 1 else ROOT / "site"
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    write_html(out_dir / "index.html", page_items, feeds, failed, base, now)
-    write_rss(out_dir / "feed.xml", rss_items, base, now)
+    feeds = yaml.safe_load(FEEDS_FILE.read_text(encoding="utf-8"))["feeds"]
+    base = base_url()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    items, failed, filter_stats = collect(feeds, now)
+    items, otd_dropped = drop_on_this_day(items)
+    if otd_dropped:
+        print(f"#OtD / #OnThisDay paylaşımları çıkarıldı ({sum(otd_dropped.values())}):")
+        for src, n in sorted(otd_dropped.items(), key=lambda x: -x[1]):
+            print(f"  {src}: {n}")
+    groups = build_groups(items, now)
+    rss_groups = [g for g in groups if g["in_all"]][:FEED_LIMIT]
+
+    write_html(out_dir / "index.html", groups, feeds, failed, base, now)
+    write_rss(out_dir / "feed.xml", rss_groups, base, now)
     write_opml(out_dir / "feeds.opml", feeds, now)
 
     if filter_stats:
         print("Filtre özeti (çekilen -> geçen -> son 45 gün):")
         for name, kind, fetched, kept, recent_n in filter_stats:
             print(f"  {name} [{kind}]: {fetched} -> {kept} -> {recent_n}")
+    multi = [g for g in groups if g["size"] > 1]
+    week = week_stats(groups, now)
     print(
-        f"Bitti: sayfada {len(page_items)} öğe ({len(news)} haber, {len(social)} sosyal medya; "
-        f"Tümü görünümünde {sum(i['in_all'] for i in page_items)}), feed.xml'de {len(rss_items)} öğe, "
-        f"{len(feeds) - len(failed)}/{len(feeds)} kaynak çalıştı. Adres: {base} -> {out_dir}"
+        f"Gruplama: {len(items)} ham öğe -> {sum(g['size'] for g in groups)} öğe sayfada, "
+        f"{len(groups)} grup ({len(multi)} çok kaynaklı, en büyüğü "
+        f"{max((g['size'] for g in groups), default=0)} öğe). "
+        f"Bu hafta: {week['stories']} hikâye, {week['kazanim']} Kazanım, {week['alarm']} Alarm."
+    )
+    print(
+        f"Bitti: sayfada {len(groups)} grup (Tümü görünümünde {sum(g['in_all'] for g in groups)}), "
+        f"feed.xml'de {len(rss_groups)} grup, {len(feeds) - len(failed)}/{len(feeds)} kaynak çalıştı. "
+        f"Adres: {base} -> {out_dir}"
     )
     return 0
 

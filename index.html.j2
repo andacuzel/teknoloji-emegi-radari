@@ -6,115 +6,221 @@
 <title>{{ title }}</title>
 <meta name="description" content="{{ description }}">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F4F3EE" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1A2E41" media="(prefers-color-scheme: dark)">
 <link rel="alternate" type="application/rss+xml" title="{{ title }}" href="{{ feed_url }}">
+<script>
+  // Kayıtlı tema seçimini CSS boyanmadan önce uygula (yanlış tema "parlaması" olmasın).
+  (function () {
+    var t = null;
+    try { t = localStorage.getItem('ter-theme'); } catch (e) { t = null; }
+    if (t === 'light' || t === 'dark') {
+      document.documentElement.setAttribute('data-theme', t);
+      var color = t === 'dark' ? '#1A2E41' : '#F4F3EE';
+      var metas = document.querySelectorAll('meta[name="theme-color"]');
+      for (var i = 0; i < metas.length; i++) metas[i].setAttribute('content', color);
+    }
+  })();
+</script>
 <style>
-  :root {
-    --bg: #f7f6f2;
-    --surface: #ffffff;
-    --text: #1c1b19;
-    --muted: #5b5852;
-    --border: #e2dfd6;
-    --accent: #b3261e;
-    --accent-soft: #fbe9e7;
-    --chip: #efece4;
-    --link: #1a1a1a;
+  /* Renkler: lacivert #1A2E41, kırmızı #DD3744, kırık beyaz #DDE1DA.
+     Kırmızı yalnızca süs (üst çizgi, başlıktaki süslü parantezler, odak çizgisi) ve Alarm içindir. */
+  :root, :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #F4F3EE;
+    --surface: #FFFFFF;
+    --surface-2: #E9E8E1;
+    --border: #D6D4CB;
+    --text: #1A2E41;
+    --text-muted: #4A5A6A;
+    --link: #1A2E41;
+    --link-hover: #B8222F;
+    --accent-bg: #1A2E41;
+    --accent-text: #F4F3EE;
+    --brand-red: #DD3744;
+    --alarm-bg: #C8303D;
+    --alarm-text: #FFFFFF;
+    --kazanim-bg: #1E7A4C;
+    --kazanim-text: #FFFFFF;
+    --focus: #DD3744;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #1A2E41;
+    --surface: #223A52;
+    --surface-2: #2B4560;
+    --border: #34506B;
+    --text: #DDE1DA;
+    --text-muted: #A9B3B8;
+    --link: #DDE1DA;
+    --link-hover: #F58A92;
+    --accent-bg: #DDE1DA;
+    --accent-text: #1A2E41;
+    --brand-red: #DD3744;
+    --alarm-bg: #F27D86;
+    --alarm-text: #1A2E41;
+    --kazanim-bg: #5CC48F;
+    --kazanim-text: #1A2E41;
+    --focus: #F27D86;
   }
   @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #141413;
-      --surface: #1e1d1b;
-      --text: #ecebe6;
-      --muted: #a9a69e;
-      --border: #34322e;
-      --accent: #ff8a7a;
-      --accent-soft: #3a2220;
-      --chip: #2a2926;
-      --link: #f4f3ef;
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #1A2E41;
+      --surface: #223A52;
+      --surface-2: #2B4560;
+      --border: #34506B;
+      --text: #DDE1DA;
+      --text-muted: #A9B3B8;
+      --link: #DDE1DA;
+      --link-hover: #F58A92;
+      --accent-bg: #DDE1DA;
+      --accent-text: #1A2E41;
+      --brand-red: #DD3744;
+      --alarm-bg: #F27D86;
+      --alarm-text: #1A2E41;
+      --kazanim-bg: #5CC48F;
+      --kazanim-text: #1A2E41;
+      --focus: #F27D86;
     }
   }
+
   * { box-sizing: border-box; }
   html { -webkit-text-size-adjust: 100%; }
   body {
     margin: 0;
+    border-top: 4px solid var(--brand-red);
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
     font-size: 17px;
     line-height: 1.55;
   }
+  a { color: var(--link); text-decoration: underline; text-underline-offset: 3px; }
+  a:hover, a:focus-visible { color: var(--link-hover); }
+  a:focus-visible, button:focus-visible, input:focus-visible, summary:focus-visible {
+    outline: 2px solid var(--focus); outline-offset: 2px;
+  }
+  button { font: inherit; cursor: pointer; }
   .wrap { max-width: 760px; margin: 0 auto; padding: 0 16px; }
-  header { padding: 32px 0 12px; }
-  h1 { font-size: 1.75rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -0.01em; }
-  h1 span { color: var(--accent); }
-  .subtitle { margin: 0; color: var(--muted); }
+
+  header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 20px; padding: 28px 0 8px; }
+  h1 {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    font-weight: 700; font-size: clamp(1.05rem, 4.9vw, 1.5rem); line-height: 1.25; margin: 0 0 8px;
+    letter-spacing: -0.02em; white-space: nowrap;
+  }
+  h1 .brace { color: var(--brand-red); }
+  .subtitle { margin: 0; color: var(--text-muted); }
+  .theme-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; flex: none; }
+  .theme-switch button {
+    background: var(--surface-2); color: var(--text); border: 0;
+    padding: 5px 10px; font-size: 0.8rem; font-weight: 600;
+  }
+  .theme-switch button + button { border-left: 1px solid var(--border); }
+  .theme-switch button[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent-text); }
+  .theme-switch button:focus-visible { outline-offset: -3px; }
 
   .box {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 12px;
+    border-radius: 10px;
     padding: 14px 16px;
     margin: 18px 0;
     font-size: 0.92rem;
   }
-  .btn { display: inline-block; text-decoration: none; }
-  button, .btn {
-    font: inherit; font-size: 0.9rem; font-weight: 600;
-    padding: 8px 14px;
-    border-radius: 8px;
-    border: 1px solid var(--accent);
-    background: var(--accent); color: var(--surface);
-    cursor: pointer; white-space: nowrap;
+  .btn {
+    display: inline-block; text-decoration: none;
+    font-size: 0.9rem; font-weight: 600;
+    padding: 8px 14px; border-radius: 8px;
+    background: var(--accent-bg); color: var(--accent-text);
   }
-  .meta-row { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 10px; color: var(--muted); }
-  .meta-row a { color: var(--text); }
+  .btn:hover, .btn:focus-visible { color: var(--accent-text); text-decoration: underline; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 10px; color: var(--text-muted); }
 
-  .controls { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 10px 0; border-bottom: 1px solid var(--border); }
+  .controls { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 10px 0; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
   .search {
     width: 100%;
     font: inherit;
     padding: 10px 12px;
     border: 1px solid var(--border); border-radius: 10px;
-    background: var(--surface); color: var(--text);
+    background: var(--surface-2); color: var(--text);
   }
+  .search::placeholder { color: var(--text-muted); opacity: 1; }
   .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
   .chip {
-    background: var(--chip); color: var(--text);
-    border: 1px solid transparent;
+    background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--border);
     border-radius: 999px;
-    padding: 6px 14px;
-    font-weight: 500;
+    padding: 5px 14px;
+    font-size: 0.92rem; font-weight: 500;
   }
-  .chip[aria-pressed="true"] { background: var(--accent); color: var(--surface); border-color: var(--accent); }
-  .count { color: var(--muted); font-size: 0.85rem; margin: 10px 0 0; }
+  .chip[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent-text); border-color: var(--accent-bg); }
+  .chips-tags { margin-top: 8px; }
+  .chip.kazanim[aria-pressed="true"] { background: var(--kazanim-bg); color: var(--kazanim-text); border-color: var(--kazanim-bg); }
+  .chip.alarm[aria-pressed="true"] { background: var(--alarm-bg); color: var(--alarm-text); border-color: var(--alarm-bg); }
+  .count { color: var(--text-muted); font-size: 0.85rem; margin: 10px 0 0; }
+  .week { margin: 0 0 4px; font-size: 0.9rem; color: var(--text-muted); }
+  .week strong { color: var(--text); }
 
   ol.items { list-style: none; margin: 0; padding: 0; }
-  .item { padding: 16px 0; border-bottom: 1px solid var(--border); }
-  .item h2 { font-size: 1.07rem; line-height: 1.35; margin: 0 0 6px; font-weight: 650; }
-  .item h2 a { color: var(--link); text-decoration: none; }
-  .item h2 a:hover, .item h2 a:focus { text-decoration: underline; }
-  .item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 0.84rem; color: var(--muted); }
-  .tag { background: var(--accent-soft); color: var(--accent); border-radius: 6px; padding: 1px 8px; font-weight: 600; font-size: 0.78rem; }
+  .item {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+    margin: 0 0 12px;
+  }
+  .item h2 { font-size: 1.07rem; line-height: 1.35; margin: 0 0 8px; font-weight: 650; }
+  .item h2 a { color: var(--text); }
+  .item h2 a:hover, .item h2 a:focus-visible { color: var(--link-hover); }
+  .item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 0.84rem; color: var(--text-muted); }
+  .tag { background: var(--surface-2); color: var(--text-muted); border-radius: 6px; padding: 0 8px; font-weight: 600; font-size: 0.78rem; }
   .source { font-weight: 600; color: var(--text); }
-  .discuss { color: var(--muted); }
-  .badge { border: 1px solid var(--border); color: var(--muted); border-radius: 6px; padding: 0 6px; font-size: 0.72rem; font-weight: 600; }
-  .summary { margin: 8px 0 0; color: var(--muted); font-size: 0.95rem; }
-  .empty { padding: 32px 0; text-align: center; color: var(--muted); }
+  .discuss { color: var(--text-muted); }
+  .badge { border: 1px solid var(--border); color: var(--text-muted); border-radius: 6px; padding: 0 6px; font-size: 0.72rem; font-weight: 600; }
+  .summary { margin: 8px 0 0; color: var(--text-muted); font-size: 0.95rem; }
+  .flags { display: flex; gap: 6px; margin-bottom: 8px; }
+  .flag {
+    border-radius: 5px; padding: 1px 8px;
+    font-size: 0.7rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase;
+  }
+  .flag.kazanim { background: var(--kazanim-bg); color: var(--kazanim-text); }
+  .flag.alarm { background: var(--alarm-bg); color: var(--alarm-text); }
+  .more-btn {
+    margin-top: 10px; padding: 4px 10px;
+    background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    font-size: 0.85rem; font-weight: 600;
+  }
+  .more-btn::after { content: " ▾"; }
+  .more-btn[aria-expanded="true"]::after { content: " ▴"; }
+  .others { list-style: none; margin: 8px 0 0; padding: 4px 12px; background: var(--surface-2); border-radius: 8px; }
+  .others li { margin: 8px 0; font-size: 0.9rem; }
+  .others .o-meta { display: block; font-size: 0.8rem; color: var(--text-muted); }
+  .others .o-meta strong { color: var(--text); font-weight: 600; }
+  .empty { padding: 32px 0; text-align: center; color: var(--text-muted); }
 
-  footer { padding: 28px 0 48px; font-size: 0.88rem; color: var(--muted); }
+  footer { padding: 28px 0 48px; font-size: 0.88rem; color: var(--text-muted); }
   footer h2 { font-size: 1rem; color: var(--text); margin: 0 0 8px; }
   footer ul { margin: 0; padding-left: 18px; }
   footer li { margin: 4px 0; word-break: break-word; }
-  footer a { color: inherit; }
-  .reason { display: block; font-size: 0.8rem; opacity: 0.85; }
-  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .reason { display: block; font-size: 0.8rem; }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>Teknoloji Emeği <span>Radarı</span></h1>
-    <p class="subtitle">{{ description }}</p>
+    <div>
+      <h1><span class="brace" aria-hidden="true">{ </span>Teknoloji Emeği Radarı<span class="brace" aria-hidden="true"> }</span></h1>
+      <p class="subtitle">{{ description }}</p>
+    </div>
+    <div class="theme-switch" role="group" aria-label="Tema">
+      <button type="button" data-theme-choice="auto" aria-pressed="true">Otomatik</button>
+      <button type="button" data-theme-choice="light" aria-pressed="false">Açık</button>
+      <button type="button" data-theme-choice="dark" aria-pressed="false">Koyu</button>
+    </div>
   </header>
 
   <section class="box" aria-label="Kaynak listesi">
@@ -124,21 +230,34 @@
     </div>
   </section>
 
+  <p class="week">Bu hafta: <strong>{{ week.stories }}</strong> hikâye, <strong>{{ week.kazanim }}</strong> Kazanım, <strong>{{ week.alarm }}</strong> Alarm</p>
+
   <div class="controls">
     <input class="search" id="search" type="search" placeholder="Haberlerde ara…" aria-label="Haberlerde ara" autocomplete="off">
     <div class="chips" role="group" aria-label="Kategori filtresi">
-      <button type="button" class="chip" data-cat="" aria-pressed="true">Tümü</button>
+      <button type="button" class="chip cat-chip" data-cat="" aria-pressed="true">Tümü</button>
       {% for c in categories %}
-      <button type="button" class="chip" data-cat="{{ c }}" aria-pressed="false">{{ c }}</button>
+      <button type="button" class="chip cat-chip" data-cat="{{ c }}" aria-pressed="false">{{ c }}</button>
       {% endfor %}
     </div>
-    <p class="count" id="count" aria-live="polite">{{ items|selectattr("in_all")|list|length }} haber</p>
+    <div class="chips chips-tags" role="group" aria-label="Etiket filtresi">
+      <button type="button" class="chip tag-chip kazanim" data-tag="kazanim" aria-pressed="false">Kazanım</button>
+      <button type="button" class="chip tag-chip alarm" data-tag="alarm" aria-pressed="false">Alarm</button>
+    </div>
+    <p class="count" id="count" aria-live="polite">{{ groups|selectattr("in_all")|list|length }} haber</p>
   </div>
 
   <main>
     <ol class="items" id="items">
-      {% for it in items %}
-      <li class="item" data-cat="{{ it.category }}" data-all="{{ 1 if it.in_all else 0 }}"{% if not it.in_all %} hidden{% endif %}>
+      {% for g in groups %}
+      {% set it = g.lead %}
+      <li class="item" data-cat="{{ g.category }}" data-all="{{ 1 if g.in_all else 0 }}" data-tags="{{ 'kazanim ' if g.kazanim }}{{ 'alarm' if g.alarm }}"{% if not g.in_all %} hidden{% endif %}>
+        {% if g.kazanim or g.alarm %}
+        <div class="flags">
+          {% if g.kazanim %}<span class="flag kazanim">Kazanım</span>{% endif %}
+          {% if g.alarm %}<span class="flag alarm">Alarm</span>{% endif %}
+        </div>
+        {% endif %}
         <h2><a href="{{ it.link }}" target="_blank" rel="noopener noreferrer">{{ it.title }}</a></h2>
         <div class="item-meta">
           <span class="source">{{ it.source }}</span>
@@ -154,10 +273,21 @@
         {% if it.summary %}
         <p class="summary">{{ it.summary }}</p>
         {% endif %}
+        {% if g.others %}
+        <button type="button" class="more-btn" aria-expanded="false" aria-controls="o{{ loop.index }}">{{ it.source }} + {{ g.others|length }} kaynak</button>
+        <ul class="others" id="o{{ loop.index }}" hidden>
+          {% for o in g.others %}
+          <li>
+            <span class="o-meta"><strong>{{ o.source }}</strong>{% if o.badge %} · {{ o.badge }}{% endif %} · <time datetime="{{ o.date_iso }}">{{ o.date_tr }}</time></span>
+            <a href="{{ o.link }}" target="_blank" rel="noopener noreferrer">{{ o.title }}</a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% endif %}
       </li>
       {% endfor %}
     </ol>
-    <p class="empty" id="empty" {% if items %}hidden{% endif %}>Bu filtreyle eşleşen haber yok.</p>
+    <p class="empty" id="empty" {% if groups %}hidden{% endif %}>Bu filtreyle eşleşen haber yok.</p>
   </main>
 
   <footer>
@@ -178,23 +308,34 @@
 <script>
 (function () {
   var items = Array.prototype.slice.call(document.querySelectorAll('#items .item'));
-  var chips = Array.prototype.slice.call(document.querySelectorAll('.chip'));
+  var catChips = Array.prototype.slice.call(document.querySelectorAll('.cat-chip'));
+  var tagChips = Array.prototype.slice.call(document.querySelectorAll('.tag-chip'));
   var search = document.getElementById('search');
   var countEl = document.getElementById('count');
   var emptyEl = document.getElementById('empty');
   var activeCat = '';
 
   function norm(s) { return (s || '').toLocaleLowerCase('tr'); }
+  // Arama, gruptaki tüm kaynakların başlıklarında da yapılır (gizli liste dahil).
   items.forEach(function (li) { li._text = norm(li.textContent); });
+
+  function activeTags() {
+    return tagChips.filter(function (c) { return c.getAttribute('aria-pressed') === 'true'; })
+                   .map(function (c) { return c.getAttribute('data-tag'); });
+  }
 
   function apply() {
     var terms = norm(search.value).split(/\s+/).filter(Boolean);
+    var tags = activeTags();
     var shown = 0;
     items.forEach(function (li) {
       // "Tümü": sosyal medyadan yalnızca seçilmiş son gönderiler (data-all="1")
       var inView = activeCat ? li.getAttribute('data-cat') === activeCat
                              : li.getAttribute('data-all') === '1';
-      var ok = inView &&
+      var itemTags = (li.getAttribute('data-tags') || '').split(' ');
+      // Etiket seçiliyse: seçili etiketlerden en az birini taşıyan gruplar
+      var tagOk = !tags.length || tags.some(function (t) { return itemTags.indexOf(t) !== -1; });
+      var ok = inView && tagOk &&
         terms.every(function (t) { return li._text.indexOf(t) !== -1; });
       li.hidden = !ok;
       if (ok) shown++;
@@ -203,14 +344,58 @@
     emptyEl.hidden = shown !== 0;
   }
 
-  chips.forEach(function (chip) {
+  catChips.forEach(function (chip) {
     chip.addEventListener('click', function () {
       activeCat = chip.getAttribute('data-cat');
-      chips.forEach(function (c) { c.setAttribute('aria-pressed', c === chip ? 'true' : 'false'); });
+      catChips.forEach(function (c) { c.setAttribute('aria-pressed', c === chip ? 'true' : 'false'); });
+      apply();
+    });
+  });
+  tagChips.forEach(function (chip) {
+    chip.addEventListener('click', function () {
+      chip.setAttribute('aria-pressed', chip.getAttribute('aria-pressed') === 'true' ? 'false' : 'true');
       apply();
     });
   });
   search.addEventListener('input', apply);
+
+  // Tema: Otomatik (sistem) / Açık / Koyu. Seçim localStorage'da saklanır; erişilemezse Otomatik.
+  var root = document.documentElement;
+  var themeBtns = Array.prototype.slice.call(document.querySelectorAll('[data-theme-choice]'));
+  var metas = Array.prototype.slice.call(document.querySelectorAll('meta[name="theme-color"]'));
+  function showTheme(choice) {
+    themeBtns.forEach(function (b) {
+      b.setAttribute('aria-pressed', b.getAttribute('data-theme-choice') === choice ? 'true' : 'false');
+    });
+    metas.forEach(function (m) {
+      var own = (m.getAttribute('media') || '').indexOf('dark') !== -1 ? '#1A2E41' : '#F4F3EE';
+      m.setAttribute('content', choice === 'dark' ? '#1A2E41' : choice === 'light' ? '#F4F3EE' : own);
+    });
+  }
+  function setTheme(choice) {
+    if (choice === 'light' || choice === 'dark') {
+      root.setAttribute('data-theme', choice);
+      try { localStorage.setItem('ter-theme', choice); } catch (e) {}
+    } else {
+      choice = 'auto';
+      root.removeAttribute('data-theme');
+      try { localStorage.removeItem('ter-theme'); } catch (e) {}
+    }
+    showTheme(choice);
+  }
+  showTheme(root.getAttribute('data-theme') || 'auto');
+  themeBtns.forEach(function (b) {
+    b.addEventListener('click', function () { setTheme(b.getAttribute('data-theme-choice')); });
+  });
+
+  document.getElementById('items').addEventListener('click', function (e) {
+    var btn = e.target.closest('.more-btn');
+    if (!btn) return;
+    var list = document.getElementById(btn.getAttribute('aria-controls'));
+    var open = btn.getAttribute('aria-expanded') === 'true';
+    btn.setAttribute('aria-expanded', open ? 'false' : 'true');
+    list.hidden = open;
+  });
 })();
 </script>
 </body>
