@@ -4,9 +4,9 @@ Dünyada teknoloji ve oyun sektöründe örgütlenme, sendika, grev, işten çı
 
 ## Nerede?
 
-- **Site:** `https://<kullanıcı-adı>.github.io/teknoloji-emegi-radari/`
-- **Birleşik RSS beslemesi:** `https://<kullanıcı-adı>.github.io/teknoloji-emegi-radari/feed.xml`
-- **Kaynak listesi (OPML):** `https://<kullanıcı-adı>.github.io/teknoloji-emegi-radari/feeds.opml`
+- **Site:** `https://andacuzel.github.io/teknoloji-emegi-radari/`
+- **Birleşik RSS beslemesi:** `https://andacuzel.github.io/teknoloji-emegi-radari/feed.xml`
+- **Kaynak listesi (OPML):** `https://andacuzel.github.io/teknoloji-emegi-radari/feeds.opml`
 
 `<kullanıcı-adı>` yerine GitHub kullanıcı adınızı yazın.
 
