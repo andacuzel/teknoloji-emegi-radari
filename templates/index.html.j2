@@ -206,6 +206,9 @@
   footer ul { margin: 0; padding-left: 18px; }
   footer li { margin: 4px 0; word-break: break-word; }
   .reason { display: block; font-size: 0.8rem; }
+  .methods { margin-top: 14px; }
+  .methods summary { cursor: pointer; color: var(--text); font-weight: 600; }
+  .methods p { margin: 8px 0 4px; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -302,6 +305,19 @@
     {% else %}
     <p>Son derlemede {{ feed_count }} kaynağın hepsi çalıştı.</p>
     {% endif %}
+    <details class="methods">
+      <summary>Erişim yöntemleri</summary>
+      {% if fallbacks %}
+      <p>Normal istekle açılmayan, yedek yöntemle erişilen kaynaklar:</p>
+      <ul>
+        {% for f in fallbacks %}
+        <li>{{ f.name }}: {{ f.method }}</li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p>Bu derlemede tüm kaynaklara normal yöntemle erişildi.</p>
+      {% endif %}
+    </details>
   </footer>
 </div>
 
