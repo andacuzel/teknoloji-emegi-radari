@@ -9,10 +9,13 @@ Kullanım:
 from __future__ import annotations
 
 import html
+import http.client
 import http.cookiejar
 import os
 import re
+import socket
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -25,6 +28,8 @@ from email.utils import format_datetime
 from pathlib import Path
 
 import feedparser
+from curl_cffi import requests as curl_requests
+from curl_cffi.requests import exceptions as curl_exceptions
 import numpy as np
 import yaml
 from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -34,7 +39,6 @@ ROOT = Path(__file__).resolve().parent
 FEEDS_FILE = ROOT / "feeds.yaml"
 TEMPLATES_DIR = ROOT / "templates"
 
-TIMEOUT = 20
 MAX_AGE_DAYS = 45
 PAGE_LIMIT = 300
 FEED_LIMIT = 100
@@ -221,9 +225,61 @@ def entry_datetime(entry) -> datetime | None:
 # Toplama
 # --------------------------------------------------------------------------- #
 
-def download(url: str) -> bytes:
-    """Tarayıcı gibi indirir. Çerez kullanır (bazı siteler çerezsiz yönlendirme döngüsüne girer);
-    429/5xx yanıtlarında kısa bir beklemeyle iki kez daha dener."""
+# --- İndirme: normal istek -> Chrome taklidi (curl_cffi) -> yeniden denemeler ---------
+# GitHub Actions'ta bazı siteler (ör. Substack, Cloudflare arkasında) TLS el sıkışmasından
+# bot olduğunu anlayıp 403 döndürüyor; tarayıcı User-Agent'ı tek başına yetmiyor.
+# curl_cffi, gerçek bir Chrome'un TLS parmak izini taklit eder.
+
+NORMAL_TIMEOUT = 30
+CHROME_TIMEOUT = 45
+RETRY_TIMEOUT = 60
+RETRY_WAITS = (5, 15)            # zaman aşımı / bağlantı hatasında bekleme süreleri (sn)
+FALLBACK_STATUSES = {403, 429, 503}
+SUBSTACK_GAP = 2.0               # *.substack.com'a art arda istekler arası bekleme (sn)
+
+METHOD_NORMAL = "normal"
+METHOD_CHROME = "chrome-taklidi"
+METHOD_RETRY = "yeniden deneme"
+
+CHROME_HEADERS = {
+    "Accept": "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+class FetchFailure(Exception):
+    """Bir deneme başarısız oldu. kind: 'blocked' (403/429/503, Cloudflare sayfası,
+    besleme olmayan yanıt), 'transient' (zaman aşımı, bağlantı, 5xx) ya da 'fatal'."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+_substack_lock = threading.Lock()
+_substack_last = 0.0
+
+
+def polite_wait(url: str) -> None:
+    """Substack'e art arda gelen istekler arasında en az SUBSTACK_GAP saniye bırak."""
+    global _substack_last
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if not (host == "substack.com" or host.endswith(".substack.com")):
+        return
+    with _substack_lock:
+        wait = _substack_last + SUBSTACK_GAP - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _substack_last = time.monotonic()
+
+
+def is_challenge_page(data: bytes) -> bool:
+    head = data[:20000]
+    return b"cf-chl" in head or b"Just a moment" in head
+
+
+def get_normal(url: str) -> bytes:
+    """1. deneme: standart istek (çerezli, tarayıcı User-Agent'ı)."""
     opener = urllib.request.build_opener(
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
     )
@@ -235,31 +291,100 @@ def download(url: str) -> bytes:
             "Accept-Language": "tr,en;q=0.8",
         },
     )
-    for attempt in range(3):
-        try:
-            with opener.open(req, timeout=TIMEOUT) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as exc:
-            if attempt < 2 and (exc.code == 429 or exc.code >= 500):
-                time.sleep(5 * (attempt + 1))
-                continue
-            raise
-    raise RuntimeError("unreachable")
-
-
-def fetch(feed: dict) -> tuple[dict, list[dict] | None, str | None]:
-    """Bir kaynağı indirir. (feed, öğeler, hata) döndürür; hiçbir zaman istisna fırlatmaz."""
     try:
-        parsed = feedparser.parse(download(feed["url"]))
-        if not parsed.entries:
-            reason = "Hiç öğe yok"
-            if parsed.bozo:
-                reason += f" (ayrıştırma hatası: {type(parsed.bozo_exception).__name__})"
-            return feed, None, reason
-        return feed, parse_entries(feed, parsed.entries), None
-    except Exception as exc:  # ağ, HTTP, zaman aşımı, ayrıştırma...
-        msg = str(exc) or type(exc).__name__
-        return feed, None, f"{type(exc).__name__}: {msg}"[:200]
+        with opener.open(req, timeout=NORMAL_TIMEOUT) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code in FALLBACK_STATUSES:
+            raise FetchFailure("blocked", f"HTTP {exc.code}") from exc
+        if exc.code >= 500:
+            raise FetchFailure("transient", f"HTTP {exc.code}") from exc
+        raise FetchFailure("fatal", f"HTTP {exc.code}") from exc
+    except (TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException,
+            urllib.error.URLError) as exc:
+        raise FetchFailure("transient", f"{type(exc).__name__}: {exc}") from exc
+
+
+def get_chrome(url: str, timeout: int) -> bytes:
+    """2. deneme ve yeniden denemeler: curl_cffi ile Chrome taklidi."""
+    try:
+        resp = curl_requests.get(url, impersonate="chrome", timeout=timeout,
+                                 headers=CHROME_HEADERS, allow_redirects=True)
+    except (curl_exceptions.Timeout, curl_exceptions.ConnectionError) as exc:
+        raise FetchFailure("transient", f"{type(exc).__name__}: {exc}") from exc
+    except curl_exceptions.RequestException as exc:
+        raise FetchFailure("transient", f"{type(exc).__name__}: {exc}") from exc
+    if resp.status_code in FALLBACK_STATUSES:
+        raise FetchFailure("blocked", f"HTTP {resp.status_code}")
+    if resp.status_code >= 500:
+        raise FetchFailure("transient", f"HTTP {resp.status_code}")
+    if resp.status_code >= 400:
+        raise FetchFailure("fatal", f"HTTP {resp.status_code}")
+    return resp.content
+
+
+def parse_feed(data: bytes):
+    """Baytları besleme olarak ayrıştırır. Cloudflare sayfası ya da besleme olmayan
+    yanıt (bozo ve hiç öğe yok) 'blocked' sayılır ki bir sonraki yönteme geçilsin."""
+    if is_challenge_page(data):
+        raise FetchFailure("blocked", "Cloudflare doğrulama sayfası döndü")
+    parsed = feedparser.parse(data)
+    if not parsed.entries and parsed.bozo:
+        raise FetchFailure("blocked", f"besleme değil ({type(parsed.bozo_exception).__name__})")
+    return parsed
+
+
+def fetch_parsed(url: str):
+    """(ayrıştırılmış besleme, kullanılan yöntem) döndürür; hepsi başarısızsa
+    FetchFailure fırlatır (mesajda denemelerin sırası yazar)."""
+    trail: list[str] = []
+
+    def attempt(label: str, getter):
+        polite_wait(url)
+        try:
+            return parse_feed(getter())
+        except FetchFailure as exc:
+            trail.append(f"{label}: {exc}")
+            raise
+
+    try:
+        return attempt(METHOD_NORMAL, lambda: get_normal(url)), METHOD_NORMAL
+    except FetchFailure as exc:
+        if exc.kind == "fatal":
+            raise FetchFailure("fatal", " → ".join(trail)) from None
+        need_retry = exc.kind == "transient"
+
+    if not need_retry:  # engellendi: Chrome taklidi
+        try:
+            return attempt(METHOD_CHROME, lambda: get_chrome(url, CHROME_TIMEOUT)), METHOD_CHROME
+        except FetchFailure as exc:
+            if exc.kind != "transient":
+                raise FetchFailure(exc.kind, " → ".join(trail)) from None
+
+    for wait in RETRY_WAITS:  # zaman aşımı / bağlantı hatası: bekle, Chrome taklidiyle yeniden dene
+        time.sleep(wait)
+        try:
+            return attempt(METHOD_RETRY, lambda: get_chrome(url, RETRY_TIMEOUT)), METHOD_RETRY
+        except FetchFailure as exc:
+            if exc.kind != "transient":
+                break
+    raise FetchFailure("fatal", " → ".join(trail))
+
+
+def fetch(feed: dict) -> tuple[dict, list[dict] | None, str | None, str | None]:
+    """Bir kaynağı indirir. (feed, öğeler, hata, yöntem) döndürür; asla istisna fırlatmaz."""
+    try:
+        parsed, method = fetch_parsed(feed["url"])
+    except FetchFailure as exc:
+        return feed, None, str(exc)[:300], None
+    except Exception as exc:  # beklenmeyen her şey: derleme yine de sürsün
+        return feed, None, f"{type(exc).__name__}: {exc}"[:300], None
+    if not parsed.entries:
+        return feed, None, "Hiç öğe yok", method
+    try:
+        return feed, parse_entries(feed, parsed.entries), None, method
+    except Exception as exc:
+        return feed, None, f"{type(exc).__name__}: {exc}"[:300], method
 
 
 def parse_entries(feed: dict, entries) -> list[dict]:
@@ -728,7 +853,7 @@ def week_stats(groups: list[dict], now: datetime) -> dict:
     }
 
 
-def write_html(path: Path, groups, feeds, failed, base, now) -> None:
+def write_html(path: Path, groups, feeds, failed, base, now, fallbacks=()) -> None:
     env = Environment(
         loader=FileSystemLoader(TEMPLATES_DIR),
         autoescape=select_autoescape(["html", "j2"]),
@@ -749,6 +874,7 @@ def write_html(path: Path, groups, feeds, failed, base, now) -> None:
         week=week_stats(groups, now),
         categories=categories,
         failed=failed,
+        fallbacks=list(fallbacks),
         feed_count=len(feeds),
         feed_url=base + "feed.xml",
         opml_url=base + "feeds.opml",
@@ -760,11 +886,13 @@ def write_html(path: Path, groups, feeds, failed, base, now) -> None:
 
 # --------------------------------------------------------------------------- #
 
-def collect(feeds: list[dict], now: datetime) -> tuple[list[dict], list[dict], list[tuple]]:
-    """Tüm kaynakları çeker, filtreler; (son 45 günün öğeleri, hatalı kaynaklar, filtre özeti)."""
+def collect(feeds: list[dict], now: datetime) -> tuple[list[dict], list[dict], list[tuple], list[dict]]:
+    """Tüm kaynakları çeker, filtreler. Döndürür: (son 45 günün öğeleri, hatalı kaynaklar,
+    filtre özeti, normal yöntem dışında erişilen kaynaklar)."""
     cutoff = now - timedelta(days=MAX_AGE_DAYS)
     all_items: list[dict] = []
     failed: list[dict] = []
+    fallbacks: list[dict] = []
     filter_stats: list[tuple] = []
     # Google Haberler aynı anda çok istek gelince 429 döndürür: onları sırayla,
     # aralarında kısa bir beklemeyle çek; diğer kaynakları paralel çek.
@@ -785,7 +913,10 @@ def collect(feeds: list[dict], now: datetime) -> tuple[list[dict], list[dict], l
         gn_results = gn_future.result()
     by_url = {r[0]["url"]: r for r in gn_results + other_results}
     for feed in feeds:
-        _, items, err = by_url[feed["url"]]
+        _, items, err, method = by_url[feed["url"]]
+        if method and method != METHOD_NORMAL:
+            fallbacks.append({"name": feed["name"], "method": method})
+            print(f"  ↻ {feed['name']}: {method} ile erişildi")
         if err:
             failed.append({"name": feed["name"], "url": feed["url"], "reason": err})
             print(f"  ✗ {feed['name']}: {err}")
@@ -805,7 +936,7 @@ def collect(feeds: list[dict], now: datetime) -> tuple[list[dict], list[dict], l
         else:
             print(f"  ✓ {feed['name']}: {fetched} öğe, {len(recent)} son {MAX_AGE_DAYS} gün")
         all_items.extend(recent)
-    return all_items, failed, filter_stats
+    return all_items, failed, filter_stats, fallbacks
 
 
 def main(argv: list[str]) -> int:
@@ -816,7 +947,7 @@ def main(argv: list[str]) -> int:
     base = base_url()
     now = datetime.now(timezone.utc).replace(microsecond=0)
 
-    items, failed, filter_stats = collect(feeds, now)
+    items, failed, filter_stats, fallbacks = collect(feeds, now)
     items, otd_dropped = drop_on_this_day(items)
     if otd_dropped:
         print(f"#OtD / #OnThisDay paylaşımları çıkarıldı ({sum(otd_dropped.values())}):")
@@ -825,7 +956,7 @@ def main(argv: list[str]) -> int:
     groups = build_groups(items, now)
     rss_groups = [g for g in groups if g["in_all"]][:FEED_LIMIT]
 
-    write_html(out_dir / "index.html", groups, feeds, failed, base, now)
+    write_html(out_dir / "index.html", groups, feeds, failed, base, now, fallbacks)
     write_rss(out_dir / "feed.xml", rss_groups, base, now)
     write_opml(out_dir / "feeds.opml", feeds, now)
 
